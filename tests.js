@@ -3873,6 +3873,138 @@ const DrunkTests = (() => {
         detail: 'brightest water is ' + Math.round(worst * 100) + '% of the chalk',
       };
     });
+    /* Somewhere with a proper depth of water in it, and somewhere with none for miles. */
+    function spotsOn(g) {
+      const P = CONFIG.PITCH;
+      const pool = (x, y, d) => Renderer.waterAt(g, x + d, y);
+      let wet = null;
+      let dry = null;
+      for (let y = P.top + 40; y < P.bottom - 60; y += 6) {
+        for (let x = P.left + 40; x < P.right - 40; x += 6) {
+          const reads = [-12, 0, 12].map((d) => [14, 26, 38].map((v) => pool(x, y + v, d)));
+          const all = [].concat(...reads);
+          if (!wet && all.every((v) => v > 0.8)) wet = { x, y };
+          if (!dry) {
+            let any = false;
+            for (let v = 0; v < 60 && !any; v += 3) {
+              for (let d = -24; d <= 24 && !any; d += 3) any = pool(x, y + v, d) > 0;
+            }
+            if (!any) dry = { x, y };
+          }
+        }
+      }
+      return { wet, dry };
+    }
+    check('players show up in the water and never in the grass', () => {
+      const g = matchInWeather('rainy');
+      const at = spotsOn(g);
+      const seen = () => g.red.sprite.reflection.filter((o) => o.visible);
+      const place = (spot) => {
+        g.red.sprite.setPosition(spot.x, spot.y);
+        g.events.emit('postupdate');
+        return seen();
+      };
+      const wet = place(at.wet);
+      const dryLand = wet.filter((o) => Renderer.waterAt(g, o.x, o.y) === 0).length;
+      const count = wet.length;
+      const dry = place(at.dry).length;
+      return {
+        pass: count >= 6 && dryLand === 0 && dry === 0,
+        detail: count + ' slices over a puddle, ' + dryLand + ' of them on grass, '
+          + dry + ' over dry turf',
+      };
+    });
+    check('a reflection lies over the water, under the chalk, and the ball has none', () => {
+      const g = matchInWeather('rainy');
+      g.children.depthSort();
+      const list = g.children.list;
+      const water = list.indexOf(g.wetPitch);
+      const chalk = list.map((o, i) => (o.type === 'Graphics'
+        && o.depth === Renderer.DEPTH.pitch ? i : -1)).filter((i) => i > water)[0];
+      const slices = g.players.concat(g.keepers).map((p) => p.sprite.reflection);
+      const placed = [].concat(...slices).every((o) => {
+        const i = list.indexOf(o);
+        return i > water && i < chalk;
+      });
+      return {
+        pass: slices.length === 4 && placed && !g.ball.reflection,
+        detail: slices.length + ' people reflected, ball ' + (g.ball.reflection ? 'too' : 'not'),
+      };
+    });
+    check('only the floodlit ground has lamps in the water, and only in the water', () => {
+      const was = Renderer.activeSkin;
+      try {
+        const wrong = Renderer.SKINS.filter((sk) => {
+          Renderer.applySkin(sk.key);
+          return !!matchInWeather('rainy').wetLamps !== !!sk.lights;
+        });
+        Renderer.applySkin('floodlit');
+        const g = matchInWeather('rainy');
+        const map = Renderer.WATER_MAPS[g.wetPitch.texture.key];
+        const tex = g.wetLamps.texture.getSourceImage();
+        const px = tex.getContext('2d').getImageData(0, 0, tex.width, tex.height).data;
+        let lit = 0;
+        let spilt = 0;
+        let top = 0;
+        for (let y = 0; y < tex.height; y += 1) {
+          for (let x = 0; x < tex.width; x += 1) {
+            const a = px[(y * tex.width + x) * 4 + 3];
+            if (a) lit += 1;
+            if (a && !map.depth[y * 2 * map.w + x * 2]) spilt += 1;
+            top = Math.max(top, a / 255);
+          }
+        }
+        return {
+          pass: wrong.length === 0 && lit > 500 && spilt === 0
+            && top <= Renderer.REFLECT.lampAlpha + 0.01
+            && g.wetLamps.flipX === g.wetPitch.flipX,
+          detail: lit + ' lit pixels, ' + spilt + ' on the grass, brightest ' + top.toFixed(2),
+        };
+      } finally {
+        Renderer.applySkin(was);
+      }
+    });
+    check('no reflections in the dry, or with the switch off, and none outlive a match', () => {
+      const was = Renderer.JUICE.reflections.on;
+      const smears = (g) => g.children.list.filter((o) => o.texture
+        && o.texture.key === 'smear').length;
+      try {
+        const sunny = smears(matchInWeather('sunny'));
+        matchInWeather('rainy');
+        const again = matchInWeather('rainy');
+        const twice = smears(again);
+        Renderer.JUICE.reflections.on = false;
+        const off = matchInWeather('rainy');
+        return {
+          pass: sunny === 0 && smears(off) === 0 && !!off.wetPitch
+            && twice === 4 * Renderer.REFLECT.body.length,
+          detail: twice + ' slices in a second wet match, ' + smears(off) + ' switched off',
+        };
+      } finally {
+        Renderer.JUICE.reflections.on = was;
+      }
+    });
+    check('the shootout is reflected too, in whichever kit is taking it', () => {
+      const chances = CONFIG.WEATHER.chances;
+      CONFIG.WEATHER.chances = { sunny: 0, rainy: 1, windy: 0, foggy: 0, snow: 0 };
+      try {
+        const p = stages.penalty();
+        const t = p.view.taker;
+        const spot = spotsOn(p).wet;
+        t.setPosition(spot.x, spot.y);
+        const shirts = ['player_red', 'player_blue'].map((key) => {
+          t.setTexture(key);
+          p.events.emit('postupdate');
+          return t.reflection[4].tintTopLeft;
+        });
+        return {
+          pass: t.reflection[4].visible && !!p.view.keeper.reflection && shirts[0] !== shirts[1],
+          detail: shirts.map((c) => '#' + c.toString(16)).join(' then '),
+        };
+      } finally {
+        CONFIG.WEATHER.chances = chances;
+      }
+    });
     check('the wet pitch has a switch, and off means the pitch it always was', () => {
       const was = Renderer.JUICE.wetPitch.on;
       Renderer.JUICE.wetPitch.on = false;

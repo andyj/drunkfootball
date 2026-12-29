@@ -429,6 +429,44 @@ const Renderer = {
   },
 
   /*
+   * What the standing water shows. A player is a smear of his own colours hanging below
+   * his boots, cut into slices that each slide about on their own, and every slice is
+   * trimmed to the water underneath it so none of him is ever reflected in grass.
+   *
+   * The ball is left out on purpose. A white blob near the ball that is not the ball is
+   * the one thing this pitch cannot have.
+   */
+  REFLECT: {
+    from: 12,                // px below the middle of him that his reflection starts
+    slice: 5.5,              // how deep each slice is, long enough to be a smear of him
+    alpha: 0.62,             // at his boots, fading out to nothing past his head
+    wobblePx: 2.2,
+    wobbleMs: 1500,
+    trimPx: 2,               // how finely a slice is fitted to the edge of the water
+    narrowest: 6,            // less water than this across and there is nothing to see
+    /* From the boots down: which part of him, and how wide that part is. */
+    body: [
+      ['boot', 16], ['shorts', 20], ['shorts', 22], ['shirt', 30], ['shirt', 32],
+      ['shirt', 30], ['skin', 16], ['hair', 14], ['hair', 10],
+    ],
+    /*
+     * The lamps: a few warm streaks smeared down each puddle, the same way a player is,
+     * and broken up by the ripples. Pointing them all back at their own towers was the
+     * other way to do it, and four sets of rays crossing came out as snakeskin.
+     */
+    lampAlpha: 0.5,
+    lampWarm: 0xffd48a,      // warmer than the lamp itself, or it reads as dried mud
+    lampReach: 760,          // px from a tower before its light is lost in the water
+    lampWide: 26,            // roughly how far apart the streaks fall
+    lampLong: 9,             // and how many times longer than that they run
+    lampRare: 0.56,          // how bright a spot has to be before it counts as a lamp
+    ripplePx: 1.5,
+  },
+
+  /* How much water is standing where, per baked sheet: filled in by bakeWater. */
+  WATER_MAPS: {},
+
+  /*
    * What is coming down, and how fast. Each mote falls on a tween rather than off the
    * clock, so the weather keeps going in the shootout too, where nothing calls onTick.
    *
@@ -611,6 +649,8 @@ const Renderer = {
     floodlights: { on: true },
     /* Dark turf and standing water, when it is raining. Paint only: nothing rolls differently. */
     wetPitch: { on: true },
+    /* And what shows up in that water: whoever is standing over it, and the lamps. */
+    reflections: { on: true },
   },
 
   /*
@@ -935,6 +975,14 @@ const Renderer = {
     });
 
     Renderer.bakeKit(g, bake);
+
+    // One slice of a reflection: solid through the middle, gone by either end.
+    bake('smear', 32, 4, () => {
+      for (let i = 0; i < 32; i += 1) {
+        g.fillStyle(0xffffff, Math.min(1, (Math.min(i, 31 - i) + 1) / 9));
+        g.fillRect(i, 0, 1, 4);
+      }
+    });
 
     // A supporter, seen from above: a blob. Baked white so each one can be tinted into
     // its own coat without a texture per colour.
@@ -1323,6 +1371,7 @@ const Renderer = {
     sync();
     sprite.art = art;
     sprite.shadow = shadow;
+    Renderer.reflect(scene, sprite, art);
     return sprite;
   },
 
@@ -1815,7 +1864,141 @@ const Renderer = {
       .setDisplaySize(P.width, P.height)
       .setFlipX(Math.random() < 0.5)
       .setDepth(Renderer.DEPTH.pitch);
+    scene.wetLamps = null;
+    if (Renderer.JUICE.reflections.on && Renderer.skinHasLights()) {
+      scene.wetLamps = scene.add.image(P.centreX, P.centreY, Renderer.bakeLamps(scene))
+        .setDisplaySize(P.width, P.height)
+        // The towers stand in all four corners alike, so this turns round with the water.
+        .setFlipX(scene.wetPitch.flipX)
+        .setBlendMode(Phaser.BlendModes.ADD)
+        .setDepth(Renderer.DEPTH.pitch);
+    }
     return scene.wetPitch;
+  },
+
+  /* How much water is standing at a spot in the world: 0 for none, 1 for a proper puddle. */
+  waterAt(scene, x, y) {
+    const sheet = scene.wetPitch;
+    const map = sheet && Renderer.WATER_MAPS[sheet.texture.key];
+    if (!map) return 0;
+    const P = CONFIG.PITCH;
+    const px = Math.floor(sheet.flipX ? P.right - x : x - P.left);
+    const py = Math.floor(y - P.top);
+    if (px < 0 || py < 0 || px >= map.w || py >= map.h) return 0;
+    return map.depth[py * map.w + px] / 255;
+  },
+
+  /*
+   * The lamps in the water, worked out from the water itself. Baked at half size, because
+   * a streak of light on a wet pitch has no hard edge to lose, and white-hot nowhere: it
+   * is added to the picture, so its alpha is all the brightness it will ever have.
+   */
+  bakeLamps(scene) {
+    const wet = scene.wetPitch.texture.key;
+    const key = wet + '_lamps';
+    if (scene.textures.exists(key)) return key;
+
+    const R = Renderer.REFLECT;
+    const P = CONFIG.PITCH;
+    const map = Renderer.WATER_MAPS[wet];
+    const w = Math.floor(map.w / 2);
+    const h = Math.floor(map.h / 2);
+    const warm = R.lampWarm;
+    const towers = Renderer.pylonPositions().map((t) => ({ x: t.x - P.left, y: t.y - P.top }));
+    // Worked out squashed flat and then read stretched, which is what makes it a streak.
+    const smear = Renderer.roughGround(map.w, map.h / R.lampLong, R.lampWide);
+
+    const canvas = scene.textures.createCanvas(key, w, h);
+    const sheet = canvas.context.createImageData(w, h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const water = map.depth[y * 2 * map.w + x * 2] / 255;
+        if (water > 0) {
+          const near = towers.reduce((most, t) => Math.max(most,
+            1 - Math.sqrt((x * 2 - t.x) ** 2 + (y * 2 - t.y) ** 2) / R.lampReach), 0);
+          const spot = smear(x * 2, (y * 2) / R.lampLong);
+          const streak = Math.min(1, Math.max(0, (spot - R.lampRare) * 7));
+          const ripple = 0.6 + 0.4 * Math.sin(y / R.ripplePx + Math.sin(x / 7) * 1.5);
+          const light = streak * ripple * Math.sqrt(near);
+          const at = (y * w + x) * 4;
+          sheet.data[at] = (warm >> 16) & 0xff;
+          sheet.data[at + 1] = (warm >> 8) & 0xff;
+          sheet.data[at + 2] = warm & 0xff;
+          sheet.data[at + 3] = 255 * R.lampAlpha * water * light;
+        }
+      }
+    }
+    canvas.context.putImageData(sheet, 0, 0);
+    canvas.refresh();
+    return key;
+  },
+
+  /*
+   * Hangs a reflection off somebody. His colours are read off whichever picture he is
+   * wearing this frame, because the shootout dresses one figure as both teams in turn.
+   */
+  reflect(scene, sprite, art) {
+    if (!scene.wetPitch || !Renderer.JUICE.reflections.on) return null;
+    const R = Renderer.REFLECT;
+    const C = Renderer.PALETTE;
+    const slices = R.body.map(() => {
+      const slice = scene.add.image(sprite.x, sprite.y, 'smear')
+        .setDepth(Renderer.DEPTH.pitch).setVisible(false);
+      // Into the gap between the water and the chalk, so a line still runs over him.
+      // By index, because moveAbove leaves alone anything already higher up the list.
+      scene.children.moveTo(slice, scene.children.getIndex(scene.wetPitch) + 1);
+      return slice;
+    });
+
+    const follow = () => {
+      if (!sprite.active || !art.active) return;
+      const look = art.texture.key;
+      const team = look.indexOf('blue') === -1 ? 'Red' : 'Blue';
+      const keeper = look.indexOf('keeper') === 0;
+      const who = Renderer.KIT.people[keeper ? 'keeper' + team : team.toLowerCase()];
+      const colours = {
+        boot: C.boot,
+        shorts: C['shorts' + team],
+        shirt: keeper ? C['keeper' + team] : C[team.toLowerCase()],
+        skin: who.skin,
+        hair: who.hair,
+      };
+      slices.forEach((slice, i) => {
+        const [part, width] = R.body[i];
+        const y = sprite.y + R.from + (i + 0.5) * R.slice;
+        const x = sprite.x
+          + Math.sin((scene.time.now / R.wobbleMs) * Math.PI * 2 + i * 0.9) * R.wobblePx;
+
+        // The longest stretch of water under this slice, and the slice is made to fit it.
+        let from = 0;
+        let best = 0;
+        let bestFrom = 0;
+        let run = 0;
+        let wettest = 0;
+        for (let at = 0; at <= width; at += R.trimPx) {
+          const water = Renderer.waterAt(scene, x - width / 2 + at, y);
+          if (water > 0.25) {
+            if (!run) from = at;
+            run += R.trimPx;
+            wettest = Math.max(wettest, water);
+            if (run > best) { best = run; bestFrom = from; }
+          } else run = 0;
+        }
+        const fits = Math.min(best, width - bestFrom);
+        const seen = sprite.visible && fits >= R.narrowest;
+        slice.setVisible(seen);
+        if (!seen) return;
+        slice.setPosition(x - width / 2 + bestFrom + fits / 2, y)
+          .setDisplaySize(fits, R.slice)
+          .setTint(colours[part])
+          .setAlpha(R.alpha * wettest * sprite.alpha * (1 - (i / slices.length) * 0.65));
+      });
+    };
+    scene.events.on('postupdate', follow);
+    sprite.once('destroy', () => scene.events.off('postupdate', follow));
+    follow();
+    sprite.reflection = slices;
+    return slices;
   },
 
   /*
@@ -1897,6 +2080,9 @@ const Renderer = {
     const canvas = scene.textures.createCanvas(key, w, h);
     const sheet = canvas.context.createImageData(w, h);
     const px = sheet.data;
+    // Kept, so whatever is reflected in the water knows where the water is.
+    const map = new Uint8Array(w * h);
+    Renderer.WATER_MAPS[key] = { w, h, depth: map };
     const out = [0, 0, 0, 0];
     // One layer of paint over whatever is already on this pixel.
     const lay = (colour, alpha) => {
@@ -1925,6 +2111,7 @@ const Renderer = {
           const back = W.sky + W.skyStreak * clamp((streaks(x, y) - 0.48) * 5);
           for (let c = 0; c < 3; c += 1) sky[c] = deep[c] + (pale[c] - deep[c]) * back;
           lay(sky, W.waterAlpha * water);
+          map[y * w + x] = water * 255;
           // The lip: where the ground climbs back out towards the bottom of the screen.
           const climb = clamp((dips(x, y) - dips(x, Math.min(h - 1, y + 3))) * 40);
           lay(pale, W.glint * climb * clamp(water * 2) * (1 - water));
@@ -4420,14 +4607,18 @@ const Renderer = {
         .setDepth(Renderer.DEPTH.overlay - 2);
     }
 
+    // Facing out of the right-hand goal, at the taker.
+    const keeper = scene.add
+      .image(geom.goalLineX - CONFIG.KEEPER.lineInset, geom.spotY, 'keeper_blue')
+      .setScale(1 / Renderer.artScale())
+      .setFlipX(true)
+      .setDepth(Renderer.DEPTH.keeper);
+    [taker, keeper].forEach((who) => Renderer.reflect(scene, who, who));
+
     return {
       geom,
       taker,
-      // Facing out of the right-hand goal, at the taker.
-      keeper: scene.add.image(geom.goalLineX - CONFIG.KEEPER.lineInset, geom.spotY, 'keeper_blue')
-        .setScale(1 / Renderer.artScale())
-        .setFlipX(true)
-        .setDepth(Renderer.DEPTH.keeper),
+      keeper,
       ball: scene.add.image(geom.spotX, geom.spotY, 'ball').setDepth(Renderer.DEPTH.ball),
       // Stacked above and below the centre circle, never across it.
       score: displayAt(textX, 168, 56),
