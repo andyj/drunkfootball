@@ -402,6 +402,33 @@ const Renderer = {
   },
 
   /*
+   * What rain leaves on the ground. Worked out a pixel at a time and baked into one
+   * texture under the chalk, so all of it costs a single image a frame and every line on
+   * the pitch stays as white as it was.
+   *
+   * Standing water is kept darker than the chalk and greyer than either team on purpose:
+   * a bright puddle is a second ball, and a blue one is somebody's shirt.
+   */
+  WET: {
+    soak: 0.24,              // how much the rain darkens turf that is only damp
+    soakVary: 0.18,          // and how much more where it has really gone in
+    sheen: 0.09,             // light lying across the wet grass, at its brightest
+    level: 0.7,              // how high the ground has to dip before water stands in it
+    shore: 0.03,             // how gently a puddle thins out at its edge
+    mudWidth: 0.05,          // the churned, bare ring round the outside of one
+    mudAlpha: 0.34,
+    waterAlpha: 0.7,         // short of solid, so the grass still shows through it
+    waterDark: 0.62,         // how far the water sits below the turf it is lying on
+    sky: 0.12,               // how much light it throws back, at the least
+    skyStreak: 0.42,         // and how much more where a streak of light crosses it
+    skyTint: 0xcfdbe2,       // overcast, so barely blue at all
+    glint: 0.42,             // the lit lip along the near side
+    cell: 4,                 // px between the points the ground is really worked out at
+    puddlePx: 84,            // roughly how big a dip in the ground is
+    warp: 9,                 // how far the ground is pulled about, so no edge runs straight
+  },
+
+  /*
    * What is coming down, and how fast. Each mote falls on a tween rather than off the
    * clock, so the weather keeps going in the shootout too, where nothing calls onTick.
    *
@@ -582,6 +609,8 @@ const Renderer = {
     fullTimeConfetti: { on: true, pieces: 90 },
     /* Towers, pools and four shadows each, on the one skin that asks for them. */
     floodlights: { on: true },
+    /* Dark turf and standing water, when it is raining. Paint only: nothing rolls differently. */
+    wetPitch: { on: true },
   },
 
   /*
@@ -1599,7 +1628,7 @@ const Renderer = {
   createPitch(scene) {
     const P = CONFIG.PITCH;
     const C = Renderer.PALETTE;
-    const g = scene.add.graphics().setDepth(Renderer.DEPTH.pitch);
+    let g = scene.add.graphics().setDepth(Renderer.DEPTH.pitch);
 
     // Both of these belong to the match about to be played, and a scene handed back by
     // Phaser is the same object as last time: anything left lying about is a reference to
@@ -1638,6 +1667,12 @@ const Renderer = {
     Renderer.drawGrass(g);
     const lying = Renderer.skinNow();
     if (lying && lying.snowy) Renderer.drawLyingSnow(g);
+
+    // Rain goes over the grass and under the chalk. That needs a sheet of its own in
+    // between, so from here on everything is drawn on a fresh one laid over the water.
+    if (Renderer.layWater(scene)) {
+      g = scene.add.graphics().setDepth(Renderer.DEPTH.pitch);
+    }
 
     // The netting behind each line, laid down before the chalk so the goal line is drawn
     // over the front of it rather than stopping short of it.
@@ -1769,6 +1804,142 @@ const Renderer = {
     for (let i = 0; i < S.dusting; i += 1) {
       speck(P.left + Math.random() * P.width, P.top + Math.random() * P.height);
     }
+  },
+
+  /* The wet, if there is any today. Turned round at random, so it is not always the same bog. */
+  layWater(scene) {
+    scene.wetPitch = null;
+    if (Renderer.weather !== 'rainy' || !Renderer.JUICE.wetPitch.on) return null;
+    const P = CONFIG.PITCH;
+    scene.wetPitch = scene.add.image(P.centreX, P.centreY, Renderer.bakeWater(scene))
+      .setDisplaySize(P.width, P.height)
+      .setFlipX(Math.random() < 0.5)
+      .setDepth(Renderer.DEPTH.pitch);
+    return scene.wetPitch;
+  },
+
+  /*
+   * Smooth random ground: a grid of random heights with the gaps eased between them, laid
+   * over itself at half the size and half the strength to break up the round edges.
+   */
+  roughGround(width, height, size) {
+    const layers = [[size, 0.62], [size / 2, 0.27], [size / 4, 0.11]].map(([step, weight]) => {
+      const cols = Math.ceil(width / step) + 2;
+      const rows = Math.ceil(height / step) + 2;
+      return { step, weight, cols, points: Array.from({ length: cols * rows }, Math.random) };
+    });
+    const ease = (t) => t * t * (3 - 2 * t);
+    return (x, y) => layers.reduce((sum, { step, weight, cols, points }) => {
+      const cx = Math.floor(x / step);
+      const cy = Math.floor(y / step);
+      const tx = ease(x / step - cx);
+      const ty = ease(y / step - cy);
+      const at = cy * cols + cx;
+      const top = points[at] + (points[at + 1] - points[at]) * tx;
+      const low = points[at + cols] + (points[at + cols + 1] - points[at + cols]) * tx;
+      return sum + (top + (low - top) * ty) * weight;
+    }, 0);
+  },
+
+  /*
+   * Baked once per skin and kept, because the colours of the water come off the skin and
+   * nothing else about it changes. The ground is only worked out every few pixels and
+   * filled in between, which is most of the cost gone and none of the look.
+   */
+  bakeWater(scene) {
+    const key = 'wet_' + Renderer.activeSkin;
+    if (scene.textures.exists(key)) return key;
+
+    const W = Renderer.WET;
+    const T = Renderer.THEME;
+    const w = Math.round(CONFIG.PITCH.width);
+    const h = Math.round(CONFIG.PITCH.height);
+
+    const cols = Math.ceil(w / W.cell) + 2;
+    const rows = Math.ceil(h / W.cell) + 2;
+    const survey = (size, stretch) => {
+      const ground = Renderer.roughGround(cols * W.cell, rows * W.cell * stretch, size);
+      const grid = new Float32Array(cols * rows);
+      for (let y = 0; y < rows; y += 1) {
+        for (let x = 0; x < cols; x += 1) {
+          // Held to the sheet, because pulled off the edge of it there is no ground.
+          const wx = x * W.cell + Math.sin(y * W.cell / 47) * W.warp;
+          const wy = y * W.cell + Math.sin(x * W.cell / 61) * W.warp;
+          grid[y * cols + x] = ground(
+            Math.min(cols * W.cell, Math.max(0, wx)),
+            Math.min(rows * W.cell, Math.max(0, wy)) * stretch,
+          );
+        }
+      }
+      return (x, y) => {
+        const gx = x / W.cell;
+        const gy = y / W.cell;
+        const at = Math.floor(gy) * cols + Math.floor(gx);
+        const tx = gx - Math.floor(gx);
+        const ty = gy - Math.floor(gy);
+        const top = grid[at] + (grid[at + 1] - grid[at]) * tx;
+        const low = grid[at + cols] + (grid[at + cols + 1] - grid[at + cols]) * tx;
+        return top + (low - top) * ty;
+      };
+    };
+    // Stretched, so puddles lie wider than they are deep and the light lies in streaks.
+    const dips = survey(W.puddlePx, 1.5);
+    const light = survey(W.puddlePx * 2, 3);
+    const streaks = survey(W.puddlePx, 7);
+
+    const split = (c) => [(c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
+    const dark = split(T.nightBlack);
+    const pale = split(W.skyTint);
+    const deep = split(Renderer.darken(T.pitchGreen, W.waterDark));
+    const mud = split(Renderer.darken(Renderer.WEAR_MARK.mud, 0.35));
+    const clamp = (t) => Math.min(1, Math.max(0, t));
+
+    const canvas = scene.textures.createCanvas(key, w, h);
+    const sheet = canvas.context.createImageData(w, h);
+    const px = sheet.data;
+    const out = [0, 0, 0, 0];
+    // One layer of paint over whatever is already on this pixel.
+    const lay = (colour, alpha) => {
+      const under = out[3] * (1 - alpha);
+      const total = alpha + under;
+      if (total <= 0) return;
+      for (let c = 0; c < 3; c += 1) out[c] = (colour[c] * alpha + out[c] * under) / total;
+      out[3] = total;
+    };
+
+    const sky = [0, 0, 0];
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const depth = dips(x, y) - W.level;
+        const shine = clamp((light(x, y) - 0.4) * 3);
+        out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+
+        lay(dark, W.soak + W.soakVary * clamp(1 + depth * 4));
+        lay(pale, W.sheen * shine * (0.55 + Math.random() * 0.45));
+
+        const bank = clamp(1 + depth / W.mudWidth);
+        if (bank > 0) lay(mud, W.mudAlpha * bank * (0.7 + Math.random() * 0.3));
+
+        if (depth > 0) {
+          const water = clamp(depth / W.shore);
+          const back = W.sky + W.skyStreak * clamp((streaks(x, y) - 0.48) * 5);
+          for (let c = 0; c < 3; c += 1) sky[c] = deep[c] + (pale[c] - deep[c]) * back;
+          lay(sky, W.waterAlpha * water);
+          // The lip: where the ground climbs back out towards the bottom of the screen.
+          const climb = clamp((dips(x, y) - dips(x, Math.min(h - 1, y + 3))) * 40);
+          lay(pale, W.glint * climb * clamp(water * 2) * (1 - water));
+        }
+
+        const at = (y * w + x) * 4;
+        px[at] = out[0];
+        px[at + 1] = out[1];
+        px[at + 2] = out[2];
+        px[at + 3] = out[3] * 255;
+      }
+    }
+    canvas.context.putImageData(sheet, 0, 0);
+    canvas.refresh();
+    return key;
   },
 
   /*

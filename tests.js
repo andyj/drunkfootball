@@ -3811,6 +3811,82 @@ const DrunkTests = (() => {
           + ((old || []).length) + ' destroyed with it',
       };
     });
+    check('rain leaves the pitch wet, and nothing else does', () => {
+      const wet = matchInWeather('rainy');
+      const laid = !!wet.wetPitch && wet.wetPitch.active;
+      const dry = Object.keys(CONFIG.WEATHER.chances).filter((k) => k !== 'rainy');
+      const wrong = dry.filter((kind) => matchInWeather(kind).wetPitch !== null);
+      return {
+        pass: laid && wrong.length === 0,
+        detail: wrong.length ? 'puddles when it is ' + wrong.join(', ') : 'wet in the rain only',
+      };
+    });
+    check('the water lies over the grass and under the chalk and everybody on it', () => {
+      const g = matchInWeather('rainy');
+      const P = CONFIG.PITCH;
+      g.children.depthSort();
+      const list = g.children.list;
+      const at = list.indexOf(g.wetPitch);
+      const sheets = list.map((o, i) => (o.type === 'Graphics'
+        && o.depth === Renderer.DEPTH.pitch ? i : -1)).filter((i) => i !== -1);
+      const people = g.players.map((p) => list.indexOf(p.sprite)).concat(list.indexOf(g.ball));
+      const b = boundsOf(g.wetPitch);
+      const fits = Math.abs(b.left - P.left) < 1 && Math.abs(b.right - P.right) < 1
+        && Math.abs(b.top - P.top) < 1 && Math.abs(b.bottom - P.bottom) < 1;
+      return {
+        pass: fits && sheets.some((i) => i < at) && sheets.some((i) => i > at)
+          && people.every((i) => i > at),
+        detail: 'water at ' + at + ', pitch sheets at ' + sheets.join(' and '),
+      };
+    });
+    check('no puddle on any skin is bright enough to pass for the ball or the chalk', () => {
+      const was = Renderer.activeSkin;
+      const lum = (r, gr, b) => 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+      let worst = 0;
+      let puddled = true;
+      try {
+        Renderer.SKINS.forEach((sk) => {
+          Renderer.applySkin(sk.key);
+          const g = matchInWeather('rainy');
+          const tex = g.wetPitch.texture.getSourceImage();
+          const px = tex.getContext('2d').getImageData(0, 0, tex.width, tex.height).data;
+          const grass = Renderer.THEME.stripe;
+          const chalk = Renderer.THEME.chalkWhite;
+          const of = (c) => lum((c >> 16) & 255, (c >> 8) & 255, c & 255);
+          let top = 0;
+          let clear = 0;
+          for (let i = 0; i < px.length; i += 4) {
+            const a = px[i + 3] / 255;
+            top = Math.max(top, lum(px[i], px[i + 1], px[i + 2]) * a + of(grass) * (1 - a));
+            if (a > 0.7) clear += 1;
+          }
+          worst = Math.max(worst, top / of(chalk));
+          // Some water, but still a football pitch.
+          const share = clear / (px.length / 4);
+          if (share < 0.01 || share > 0.3) puddled = false;
+        });
+      } finally {
+        Renderer.applySkin(was);
+      }
+      return {
+        pass: worst < 0.85 && puddled,
+        detail: 'brightest water is ' + Math.round(worst * 100) + '% of the chalk',
+      };
+    });
+    check('the wet pitch has a switch, and off means the pitch it always was', () => {
+      const was = Renderer.JUICE.wetPitch.on;
+      Renderer.JUICE.wetPitch.on = false;
+      try {
+        const g = matchInWeather('rainy');
+        return {
+          pass: g.wetPitch === null && g.weatherMotes.length === Renderer.FALLING.rainy.motes
+            && g.weather === CONFIG.WEATHER.EFFECTS.rainy,
+          detail: 'still raining, still playing like rain, nothing lying on it',
+        };
+      } finally {
+        Renderer.JUICE.wetPitch.on = was;
+      }
+    });
     check('a sunny match has nothing coming down at all', () => {
       const g = matchInWeather('sunny');
       const motes = g.children.list.filter((o) => o.texture
