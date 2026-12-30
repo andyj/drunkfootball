@@ -2252,7 +2252,7 @@ const DrunkTests = (() => {
     const poolsIn = (scene) => scene.children.list.filter((o) => o.texture
       && o.texture.key === 'light_pool');
     const shadowsIn = (scene) => scene.children.list.filter((o) => o.texture
-      && o.texture.key === 'soft_shadow');
+      && (o.texture.key === 'soft_shadow' || o.texture.key === 'long_shadow'));
 
     check('the floodlit ground has a tower in each corner', () => {
       return underLights((g) => {
@@ -2318,6 +2318,63 @@ const DrunkTests = (() => {
           detail: wrongSide.length + ' on the wrong side, followed ' + moved,
         };
       });
+    });
+    check('the further the tower, the longer and fainter the shadow, and never past the limit', () => {
+      return underLights((g) => {
+        const P = CONFIG.PITCH;
+        const L = Renderer.FLOODLIGHTS.long;
+        g.red.sprite.setPosition(P.left + 160, P.top + 110);
+        Renderer.moveShadows(g.juiceState.shadows);
+        const entry = g.juiceState.shadows.find((e) => e.caster.sprite === g.red.sprite);
+        const cast = entry.blobs.map((blob, i) => ({
+          away: Math.hypot(g.red.sprite.x - entry.pylons[i].x, g.red.sprite.y - entry.pylons[i].y),
+          length: blob.displayWidth,
+          alpha: blob.alpha,
+        })).sort((a, b) => a.away - b.away);
+        const near = cast[0];
+        const far = cast[cast.length - 1];
+        return {
+          pass: far.length > near.length * 2 && far.alpha < near.alpha
+            && cast.every((c, i) => !i || c.length >= cast[i - 1].length)
+            && cast.every((c) => c.length <= L.most + 0.01),
+          detail: cast.map((c) => Math.round(c.length) + 'px at ' + Math.round(c.away)).join(', '),
+        };
+      });
+    });
+    check('a shadow points straight away from its tower, and the ball casts a small one', () => {
+      return underLights((g) => {
+        const P = CONFIG.PITCH;
+        g.ball.setPosition(P.centreX + 90, P.centreY - 70);
+        g.red.sprite.setPosition(P.centreX + 90, P.centreY - 70);
+        Renderer.moveShadows(g.juiceState.shadows);
+        const of = (sprite) => g.juiceState.shadows.find((e) => e.caster.sprite === sprite);
+        const red = of(g.red.sprite);
+        const crooked = red.blobs.filter((blob, i) => {
+          const t = red.pylons[i];
+          const want = Math.atan2(g.red.sprite.y - t.y, g.red.sprite.x - t.x);
+          return Math.abs(Phaser.Math.Angle.Wrap(blob.rotation - want)) > 0.01;
+        });
+        const small = of(g.ball).blobs.every((b, i) => b.displayWidth < red.blobs[i].displayWidth / 2
+          && b.displayHeight < red.blobs[i].displayHeight);
+        return {
+          pass: crooked.length === 0 && small,
+          detail: crooked.length + ' crooked, ball\'s ' + (small ? 'smaller' : 'too big'),
+        };
+      });
+    });
+    check('long shadows have a switch, and off is the round ones back', () => {
+      const was = Renderer.JUICE.longShadows.on;
+      Renderer.JUICE.longShadows.on = false;
+      try {
+        return underLights((g) => {
+          step(4);
+          const all = shadowsIn(g);
+          const round = all.filter((o) => o.texture.key === 'soft_shadow').length;
+          return { pass: round > 0 && round === all.length, detail: round + ' round ones' };
+        });
+      } finally {
+        Renderer.JUICE.longShadows.on = was;
+      }
     });
     check('only the floodlit ground has any of it', () => {
       const was = Renderer.activeSkin;

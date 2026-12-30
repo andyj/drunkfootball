@@ -124,6 +124,25 @@ const Renderer = {
       alpha: 0.32,
       scale: 1.2,
     },
+    /*
+     * And the long ones. The further off a lamp is the lower it sits from where you are
+     * standing, so the longer the shadow it gives you, and the less light it was blocking
+     * in the first place: near a tower it is short and dark, across the pitch long and
+     * faint. Every one of them is sharp at the boots and gone to nothing at the head.
+     */
+    long: {
+      from: 4,               // px out from the middle of whoever is casting it
+      base: 16,              // the least there is, stood right underneath a lamp
+      perPx: 0.105,          // and how much longer for every px further away
+      most: 130,
+      near: 0.6,             // how dark at the foot of the tower
+      far: 0.32,             // and from the other end of the ground
+      reach: 1100,           // px over which one becomes the other
+      width: 1.05,           // against the width of whoever it is
+      ball: 0.4,             // a ball is not as tall as a footballer
+      textureWidth: 128,
+      textureHeight: 48,
+    },
   },
 
   /*
@@ -683,6 +702,8 @@ const Renderer = {
     fullTimeConfetti: { on: true, pieces: 90 },
     /* Towers, pools and four shadows each, on the one skin that asks for them. */
     floodlights: { on: true },
+    /* Shadows that stretch away from each tower. Off, they are the round ones again. */
+    longShadows: { on: true },
     /* Dark turf and standing water, when it is raining. Paint only: nothing rolls differently. */
     wetPitch: { on: true },
     /* And what shows up in that water: whoever is standing over it, and the lamps. */
@@ -1149,6 +1170,7 @@ const Renderer = {
     });
     falloff('light_pool', 256, 48, 0.02);
     falloff('soft_shadow', 64, 14, 0.11);
+    Renderer.bakeLongShadow(scene);
     // The same falloff under everybody's feet in daylight. Its own key, so it is never
     // mistaken for one of the tower shadows the floodlit ground throws.
     falloff('foot_shadow', 64, 14, 0.11);
@@ -1180,6 +1202,39 @@ const Renderer = {
 
 
     g.destroy();
+  },
+
+  /*
+   * One long shadow lying along x with its feet at the left. The edge softens as it goes,
+   * which is what a real one does and what no amount of stretching a round one will do.
+   */
+  bakeLongShadow(scene) {
+    if (scene.textures.exists('long_shadow')) return;
+    const L = Renderer.FLOODLIGHTS.long;
+    const w = L.textureWidth;
+    const h = L.textureHeight;
+    const canvas = scene.textures.createCanvas('long_shadow', w, h);
+    const sheet = canvas.context.createImageData(w, h);
+    const ease = (t) => { const c = Math.min(1, Math.max(0, t)); return c * c * (3 - 2 * c); };
+    for (let y = 0; y < h; y += 1) {
+      const off = Math.abs((y + 0.5) / h - 0.5) * 2;
+      for (let x = 0; x < w; x += 1) {
+        const along = (x + 0.5) / w;
+        const soft = 0.22 + along * 0.5;
+        // Boots, then shoulders, then a head: wide in the middle and narrow at both ends.
+        const wide = 0.5 + 0.28 * Math.sin(Math.min(1, along * 1.5) * Math.PI);
+        const across = ease((wide + soft / 2 - off) / soft);
+        const at = (y * w + x) * 4;
+        sheet.data[at] = 255;
+        sheet.data[at + 1] = 255;
+        sheet.data[at + 2] = 255;
+        sheet.data[at + 3] = 255 * across * ease(along / 0.08) * (1 - along) ** 0.75
+          // Nothing at all along the very edge, or it draws a line round itself.
+          * ease((1 - off) / 0.12);
+      }
+    }
+    canvas.context.putImageData(sheet, 0, 0);
+    canvas.refresh();
   },
 
   /* -------------------------------------------------------------- the kits */
@@ -3452,17 +3507,22 @@ const Renderer = {
     if (!Renderer.skinHasLights()) return null;
     const F = Renderer.FLOODLIGHTS;
     const pylons = Renderer.pylonPositions();
+    const long = Renderer.JUICE.longShadows.on;
     const casters = view.players.map((p) => ({ sprite: p.sprite, size: CONFIG.PLAYER.radius * 2 }))
       .concat((view.keepers || []).map((k) => ({ sprite: k.sprite, size: CONFIG.KEEPER.width })))
-      .concat([{ sprite: view.ball, size: CONFIG.BALL.radius * 2 }]);
+      .concat([{ sprite: view.ball, size: CONFIG.BALL.radius * 2, tall: F.long.ball }]);
 
     return casters.map((caster) => ({
       caster,
-      blobs: pylons.map(() => scene.add.image(caster.sprite.x, caster.sprite.y, 'soft_shadow')
+      long,
+      blobs: pylons.map(() => (long ? scene.add.image(caster.sprite.x, caster.sprite.y, 'long_shadow')
+        .setOrigin(0, 0.5)
+        .setTint(Renderer.THEME.nightBlack)
+        .setDepth(Renderer.DEPTH.wall + 1) : scene.add.image(caster.sprite.x, caster.sprite.y, 'soft_shadow')
         .setDisplaySize(caster.size * F.shadow.scale, caster.size * F.shadow.scale)
         .setTint(Renderer.THEME.nightBlack)
         .setAlpha(F.shadow.alpha)
-        .setDepth(Renderer.DEPTH.wall + 1)),
+        .setDepth(Renderer.DEPTH.wall + 1))),
       pylons,
     }));
   },
@@ -3477,6 +3537,18 @@ const Renderer = {
         const dx = s.x - pylon.x;
         const dy = s.y - pylon.y;
         const len = Math.sqrt(dx * dx + dy * dy) || 1;
+        if (entry.long) {
+          const L = F.long;
+          const away = Math.min(1, len / L.reach);
+          const tall = entry.caster.tall || 1;
+          blob.setPosition(s.x + (dx / len) * L.from * tall, s.y + (dy / len) * L.from * tall)
+            .setRotation(Math.atan2(dy, dx))
+            .setDisplaySize(Math.min(L.most, L.base + len * L.perPx) * tall,
+              entry.caster.size * L.width)
+            .setAlpha((L.near + (L.far - L.near) * away) * s.alpha)
+            .setVisible(s.visible);
+          return;
+        }
         blob.setPosition(s.x + (dx / len) * F.shadow.offset, s.y + (dy / len) * F.shadow.offset);
         blob.setVisible(s.visible);
       });
