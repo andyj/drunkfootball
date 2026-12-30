@@ -463,6 +463,42 @@ const Renderer = {
     ripplePx: 1.5,
   },
 
+  /*
+   * Rain landing and water being thrown about. Both come out of pools made with the pitch
+   * and used over and over, so the wettest match there is never makes a single object once
+   * it has kicked off. When a pool is empty the next splash simply does not happen.
+   *
+   * A droplet is never more than a third of the size of the ball, and all of them are
+   * drawn under the players and under the ball.
+   */
+  SPLASH: {
+    perSecond: 240,          // drops landing somewhere on the pitch
+    onGrass: 0.35,           // and the share of those landing on grass that show at all
+    landings: 48,            // how many can be on the go at once
+    ringFrom: 3,
+    ringTo: 17,
+    ringMs: 460,
+    ringAlpha: 0.6,
+    speckSize: 3,
+    speckMs: 150,
+    speckAlpha: 0.4,
+
+    drops: 130,              // spray in the air at once, everybody's together
+    dropMin: 1.6,
+    dropMax: 3.4,
+    dropMsMin: 180,
+    dropMsMax: 380,
+    dropAlpha: 0.8,
+    slowing: 5,              // how quickly the air takes the speed out of one
+    teleport: 90,            // px in one frame that is a kickoff, not a run
+    /*
+     * every: px covered between one throw and the next. grass and puddle: how many drops
+     * a throw is. back: how much of the thrower's own speed they go backwards at.
+     */
+    boots: { above: 90, every: 20, grass: 2, puddle: 7, back: 0.3, kick: 75, offset: 6 },
+    ball: { above: 330, every: 13, grass: 2, puddle: 6, back: 0.16, kick: 95, offset: 0 },
+  },
+
   /* How much water is standing where, per baked sheet: filled in by bakeWater. */
   WATER_MAPS: {},
 
@@ -651,6 +687,8 @@ const Renderer = {
     wetPitch: { on: true },
     /* And what shows up in that water: whoever is standing over it, and the lamps. */
     reflections: { on: true },
+    /* Rain landing, and what boots and a moving ball kick up out of it. */
+    splashes: { on: true },
   },
 
   /*
@@ -982,6 +1020,16 @@ const Renderer = {
         g.fillStyle(0xffffff, Math.min(1, (Math.min(i, 31 - i) + 1) / 9));
         g.fillRect(i, 0, 1, 4);
       }
+    });
+
+    // Rain landing on standing water, and a drop of it in the air.
+    bake('splash_ring', 48, 48, () => {
+      g.lineStyle(4, 0xffffff, 1);
+      g.strokeCircle(24, 24, 21);
+    });
+    bake('droplet', 12, 12, () => {
+      g.fillStyle(0xffffff, 1);
+      g.fillCircle(6, 6, 5.5);
     });
 
     // A supporter, seen from above: a blob. Baked white so each one can be tinted into
@@ -1372,6 +1420,7 @@ const Renderer = {
     sprite.art = art;
     sprite.shadow = shadow;
     Renderer.reflect(scene, sprite, art);
+    Renderer.throwsSpray(scene, sprite, 'boots');
     return sprite;
   },
 
@@ -1719,7 +1768,8 @@ const Renderer = {
 
     // Rain goes over the grass and under the chalk. That needs a sheet of its own in
     // between, so from here on everything is drawn on a fresh one laid over the water.
-    if (Renderer.layWater(scene)) {
+    const water = Renderer.layWater(scene);
+    if (Renderer.createSplashes(scene) || water) {
       g = scene.add.graphics().setDepth(Renderer.DEPTH.pitch);
     }
 
@@ -1874,6 +1924,135 @@ const Renderer = {
         .setDepth(Renderer.DEPTH.pitch);
     }
     return scene.wetPitch;
+  },
+
+  /* The pools, and the one listener that runs everything in them. */
+  createSplashes(scene) {
+    scene.splashes = null;
+    if (Renderer.weather !== 'rainy' || !Renderer.JUICE.splashes.on) return null;
+    const S = Renderer.SPLASH;
+    const tint = Renderer.WET.skyTint;
+    const pool = (count, texture, depth) => Array.from({ length: count }, () => {
+      const image = scene.add.image(0, 0, texture)
+        .setTint(tint).setDepth(depth).setVisible(false);
+      return { image, left: 0, life: 1, vx: 0, vy: 0, ring: false };
+    });
+    scene.splashes = {
+      // Rain lands on the pitch, so a line is drawn over it. Spray is up off the ground.
+      landings: pool(S.landings, 'splash_ring', Renderer.DEPTH.pitch),
+      drops: pool(S.drops, 'droplet', Renderer.DEPTH.wall + 2),
+      throwers: [],
+      due: 0,
+    };
+
+    const run = (time, delta) => Renderer.runSplashes(scene, delta / 1000);
+    scene.events.on('postupdate', run);
+    scene.events.once('shutdown', () => scene.events.off('postupdate', run));
+    return scene.splashes;
+  },
+
+  /* Somebody, or something, that throws water up when it moves. */
+  throwsSpray(scene, sprite, kind) {
+    if (!scene.splashes) return;
+    scene.splashes.throwers.push({
+      sprite, how: Renderer.SPLASH[kind], x: sprite.x, y: sprite.y, gone: 0,
+    });
+  },
+
+  /* A drop landing: a ring opening out on standing water, a fleck and no more on grass. */
+  landDrop(scene, x, y) {
+    const S = Renderer.SPLASH;
+    const ring = Renderer.waterAt(scene, x, y) > 0.4;
+    if (!ring && Math.random() > S.onGrass) return null;
+    const free = scene.splashes.landings.find((o) => o.left <= 0);
+    if (!free) return null;
+    free.ring = ring;
+    free.life = (ring ? S.ringMs : S.speckMs) / 1000;
+    free.left = free.life;
+    free.image.setTexture(ring ? 'splash_ring' : 'droplet').setPosition(x, y).setVisible(true);
+    return free;
+  },
+
+  /* One throw: backwards off the way it is going, and out to both sides. */
+  throwSpray(scene, thrower, vx, vy) {
+    const S = Renderer.SPLASH;
+    const how = thrower.how;
+    const { x, y } = thrower.sprite;
+    const wet = Renderer.waterAt(scene, x, y) > 0.4;
+    let count = wet ? how.puddle : how.grass;
+    const speed = Math.sqrt(vx * vx + vy * vy) || 1;
+
+    scene.splashes.drops.some((drop) => {
+      if (count <= 0) return true;
+      if (drop.left > 0) return false;
+      count -= 1;
+      const side = count % 2 ? 1 : -1;
+      const out = side * how.kick * (0.35 + Math.random() * 0.65) * (wet ? 1.35 : 1);
+      const back = -how.back * speed * Math.random();
+      drop.vx = (vx / speed) * back - (vy / speed) * out;
+      drop.vy = (vy / speed) * back + (vx / speed) * out;
+      drop.life = (S.dropMsMin + Math.random() * (S.dropMsMax - S.dropMsMin)) / 1000;
+      drop.left = drop.life;
+      const size = S.dropMin + Math.random() * (S.dropMax - S.dropMin);
+      drop.image
+        .setPosition(x - (vy / speed) * side * how.offset, y + (vx / speed) * side * how.offset)
+        .setDisplaySize(size, size)
+        .setAlpha(S.dropAlpha)
+        .setVisible(true);
+      return false;
+    });
+    if (wet) Renderer.landDrop(scene, x, y);
+  },
+
+  runSplashes(scene, seconds) {
+    const S = Renderer.SPLASH;
+    const P = CONFIG.PITCH;
+    const all = scene.splashes;
+    if (!all || !(seconds > 0)) return;
+
+    // Capped, so a tab coming back from the background does not get its whole absence at once.
+    all.due = Math.min(12, all.due + S.perSecond * seconds);
+    while (all.due >= 1) {
+      all.due -= 1;
+      Renderer.landDrop(scene, P.left + Math.random() * P.width, P.top + Math.random() * P.height);
+    }
+
+    all.throwers.forEach((thrower) => {
+      const { sprite, how } = thrower;
+      if (!sprite.active) return;
+      const dx = sprite.x - thrower.x;
+      const dy = sprite.y - thrower.y;
+      thrower.x = sprite.x;
+      thrower.y = sprite.y;
+      const moved = Math.sqrt(dx * dx + dy * dy);
+      if (moved > S.teleport || moved / seconds < how.above || !sprite.visible) return;
+      const inside = sprite.x > P.left && sprite.x < P.right
+        && sprite.y > P.top && sprite.y < P.bottom;
+      thrower.gone += moved;
+      if (thrower.gone < how.every || !inside) return;
+      thrower.gone %= how.every;
+      Renderer.throwSpray(scene, thrower, dx / seconds, dy / seconds);
+    });
+
+    all.landings.forEach((o) => {
+      if (o.left <= 0) return;
+      o.left -= seconds;
+      const t = Math.max(0, o.left / o.life);
+      const size = o.ring ? S.ringFrom + (S.ringTo - S.ringFrom) * (1 - t * t) : S.speckSize;
+      o.image.setDisplaySize(size, size * (o.ring ? 0.7 : 1))
+        .setAlpha((o.ring ? S.ringAlpha : S.speckAlpha) * t)
+        .setVisible(o.left > 0);
+    });
+    const drag = Math.max(0, 1 - S.slowing * seconds);
+    all.drops.forEach((o) => {
+      if (o.left <= 0) return;
+      o.left -= seconds;
+      o.vx *= drag;
+      o.vy *= drag;
+      o.image.setPosition(o.image.x + o.vx * seconds, o.image.y + o.vy * seconds)
+        .setAlpha(S.dropAlpha * Math.min(1, Math.max(0, (o.left / o.life) * 1.6)))
+        .setVisible(o.left > 0);
+    });
   },
 
   /* How much water is standing at a spot in the world: 0 for none, 1 for a proper puddle. */
@@ -3367,6 +3546,7 @@ const Renderer = {
     const sprite = scene.physics.add.image(x, y, 'ball');
     sprite.body.setCircle(CONFIG.BALL.radius, 0, 0);
     sprite.setDepth(Renderer.DEPTH.ball);
+    Renderer.throwsSpray(scene, sprite, 'ball');
     return sprite;
   },
 
@@ -4613,13 +4793,18 @@ const Renderer = {
       .setScale(1 / Renderer.artScale())
       .setFlipX(true)
       .setDepth(Renderer.DEPTH.keeper);
-    [taker, keeper].forEach((who) => Renderer.reflect(scene, who, who));
+    [taker, keeper].forEach((who) => {
+      Renderer.reflect(scene, who, who);
+      Renderer.throwsSpray(scene, who, 'boots');
+    });
+    const ball = scene.add.image(geom.spotX, geom.spotY, 'ball').setDepth(Renderer.DEPTH.ball);
+    Renderer.throwsSpray(scene, ball, 'ball');
 
     return {
       geom,
       taker,
       keeper,
-      ball: scene.add.image(geom.spotX, geom.spotY, 'ball').setDepth(Renderer.DEPTH.ball),
+      ball,
       // Stacked above and below the centre circle, never across it.
       score: displayAt(textX, 168, 56),
       round: centredAt(textX, 208, 17, C.dim),

@@ -4005,6 +4005,108 @@ const DrunkTests = (() => {
         CONFIG.WEATHER.chances = chances;
       }
     });
+    const splashing = (list) => list.filter((o) => o.image.visible).length;
+    /* Walks a sprite along in a straight line without the match having a say in it. */
+    function drag(g, sprite, spot, pxPerSecond, frames) {
+      for (let i = 0; i < frames; i += 1) {
+        sprite.setPosition(spot.x + (pxPerSecond / 60) * i - 8, spot.y);
+        Renderer.runSplashes(g, 1 / 60);
+      }
+    }
+    check('rain rings the puddles and only flecks the grass', () => {
+      const g = matchInWeather('rainy');
+      const at = spotsOn(g);
+      g.splashes.landings.forEach((o) => { o.left = 0; });
+      const wet = Renderer.landDrop(g, at.wet.x, at.wet.y + 26);
+      let dry = null;
+      for (let i = 0; i < 60 && !dry; i += 1) dry = Renderer.landDrop(g, at.dry.x, at.dry.y);
+      return {
+        pass: !!wet && wet.ring && !!dry && !dry.ring,
+        detail: 'ring on water, fleck on grass',
+      };
+    });
+    check('running and a fast ball throw up spray, more in a puddle, and standing still none', () => {
+      const thrown = (who, speed, where) => {
+        const g = matchInWeather('rainy');
+        const spot = spotsOn(g)[where];
+        const sprite = who === 'ball' ? g.ball : g.red.sprite;
+        g.splashes.throwers = g.splashes.throwers.filter((t) => t.sprite === sprite);
+        sprite.setPosition(spot.x - 8, spot.y + (where === 'wet' ? 26 : 0));
+        Renderer.runSplashes(g, 1 / 60);
+        g.splashes.drops.forEach((o) => { o.left = 0; o.image.setVisible(false); });
+        g.splashes.throwers[0].gone = Renderer.SPLASH[who === 'ball' ? 'ball' : 'boots'].every - 1;
+        drag(g, sprite, { x: spot.x, y: spot.y + (where === 'wet' ? 26 : 0) }, speed, 3);
+        return splashing(g.splashes.drops);
+      };
+      const still = thrown('red', 0, 'wet');
+      const dry = thrown('red', 230, 'dry');
+      const wet = thrown('red', 230, 'wet');
+      const slowBall = thrown('ball', 150, 'wet');
+      const fastBall = thrown('ball', 750, 'wet');
+      return {
+        pass: still === 0 && dry > 0 && wet > dry && slowBall === 0 && fastBall > 0,
+        detail: 'boots ' + still + ' still, ' + dry + ' on grass, ' + wet + ' in a puddle; ball '
+          + slowBall + ' slow, ' + fastBall + ' fast',
+      };
+    });
+    check('spray stays smaller than the ball and under everybody', () => {
+      const g = matchInWeather('rainy');
+      const spot = spotsOn(g).wet;
+      drag(g, g.red.sprite, { x: spot.x, y: spot.y }, 230, 12);
+      const biggest = Math.max(...g.splashes.drops.map((o) => (o.image.visible
+        ? o.image.displayWidth : 0)));
+      const deepest = Math.max(...g.splashes.drops.concat(g.splashes.landings)
+        .map((o) => o.image.depth));
+      return {
+        pass: biggest > 0 && biggest <= (CONFIG.BALL.radius * 2) / 3
+          && deepest < Renderer.DEPTH.keeper,
+        detail: 'biggest drop ' + biggest.toFixed(1) + 'px against a ball of '
+          + CONFIG.BALL.radius * 2,
+      };
+    });
+    check('a kickoff reset is not a splash, and the pools never grow', () => {
+      const g = matchInWeather('rainy');
+      const all = g.splashes;
+      const before = g.children.list.length;
+      all.drops.forEach((o) => { o.left = 0; o.image.setVisible(false); });
+      all.throwers = all.throwers.filter((t) => t.sprite === g.red.sprite);
+      Renderer.runSplashes(g, 1 / 60);
+      g.red.sprite.setPosition(CONFIG.PITCH.left + 100, CONFIG.PITCH.top + 100);
+      Renderer.runSplashes(g, 1 / 60);
+      g.red.sprite.setPosition(CONFIG.PITCH.right - 100, CONFIG.PITCH.bottom - 100);
+      Renderer.runSplashes(g, 1 / 60);
+      const jumped = splashing(all.drops);
+      drag(g, g.red.sprite, spotsOn(g).wet, 700, 200);
+      return {
+        pass: jumped === 0 && g.children.list.length === before
+          && all.drops.length === Renderer.SPLASH.drops,
+        detail: jumped + ' drops from a reset, ' + (g.children.list.length - before)
+          + ' objects made in 200 frames of running',
+      };
+    });
+    check('no splashes in the dry or switched off, and one set of pools a match', () => {
+      const was = Renderer.JUICE.splashes.on;
+      const drops = (g) => g.children.list.filter((o) => o.texture
+        && (o.texture.key === 'droplet' || o.texture.key === 'splash_ring')).length;
+      try {
+        const sunny = matchInWeather('sunny');
+        const clear = sunny.splashes === null && drops(sunny) === 0;
+        const first = matchInWeather('rainy');
+        const listeners = first.events.listenerCount('postupdate');
+        const again = matchInWeather('rainy');
+        const same = again.events.listenerCount('postupdate') === listeners;
+        const count = drops(again);
+        Renderer.JUICE.splashes.on = false;
+        const off = matchInWeather('rainy');
+        return {
+          pass: clear && same && off.splashes === null && drops(off) === 0 && !!off.wetPitch
+            && count === Renderer.SPLASH.drops + Renderer.SPLASH.landings,
+          detail: count + ' in the pools, second match ' + (same ? 'the same' : 'has leaked'),
+        };
+      } finally {
+        Renderer.JUICE.splashes.on = was;
+      }
+    });
     check('the wet pitch has a switch, and off means the pitch it always was', () => {
       const was = Renderer.JUICE.wetPitch.on;
       Renderer.JUICE.wetPitch.on = false;
